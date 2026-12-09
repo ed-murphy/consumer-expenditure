@@ -28,7 +28,7 @@ Identifiers:
 |---|---|
 | `intrvwYY.zip` | One year's Interview release: quarterly csv files of several types |
 | `stubs.zip` | BLS's category definitions for every year (section 4) |
-| `prices.csv` | CPI series from BLS's public API (section 7) |
+| `prices.csv` | CPI series from BLS's public API (section 8) |
 
 Inside a release, the file types this package reads are:
 
@@ -70,6 +70,22 @@ There are two ways to get spending by category.
 `outputs/<year>/fmli_check.csv` compares the two, quarter by quarter. The run prints the categories that differ.
 
 Rebuilding from items fixes definitions, not the questionnaire. In April 2023 BLS shortened the interview, and some questions changed meaning. Dining out now includes alcohol bought with the meal: food away from home jumps about 30% that quarter, alcohol away from home falls about 65%, and alcohol at home rises. No recoding removes that. **Before reading a trend, plot the category by quarter and look for steps.**
+
+A multi-year run does that for you ([breaks.py](../src/cex/breaks.py); `outputs/<first>-<last>/breaks.png`). For each category it takes mean spending by interview quarter, removes the seasonal pattern, and flags a change that is large on three counts at once:
+
+- against the category's own history: more than 4 times its typical quarter-to-quarter change;
+- in size: more than 10%;
+- against sampling noise: more than 4 standard errors, from the replicate weights. Without this, rare categories in small samples throw up false alarms. The test suite's small synthetic sample did exactly that.
+
+A flagged change is a *step* if the new level lasts and a *shock* if it goes back. For 2019–2024 the steps fall in three quarters:
+
+| Quarter | Categories | Cause |
+|---|---|---|
+| 2020Q2–Q3 | Down: dining out, apparel, gasoline, personal care, admissions, public transportation. Up: groceries | The pandemic |
+| 2021Q2 | Apparel up 39% | BLS replaced its clothing item codes that quarter, during the reopening; the two cannot be separated |
+| 2023Q2 | Dining out up 29%, alcohol at home up 50%, alcohol away down 65% | The shorter questionnaire |
+
+Treat the flags as candidates. Check each one against BLS's notes on survey changes, and in the category file look for item codes marked "new UCC" or "through" a quarter.
 
 ### The category tree
 
@@ -147,10 +163,28 @@ One quarter is a noisy picture of a household. Share of interviews with no spend
 
 A car bought this quarter makes the household look rich in transportation and in total; the other three quarters make it look poor in both. Two responses, both used here:
 
-- **Average each household's interviews** (`clean.household_year`). The models run on one row per CU: its annualized spending averaged over the interviews it has in the year's files, with weights summed accordingly.
+- **Average each household's interviews** (`clean.household_year`). The models run on one row per CU: its annualized spending averaged over its interviews, with weights summed accordingly.
 - **Instrument total spending** (next section), because averaging does not remove the problem.
 
-A caveat on the averaging: within one year's five files only about 10% of CUs have all four interviews and 44% have just one, because a CU's year in the sample usually straddles two calendar years. Linking CUs across years by `cuid` would give full four-interview households. This package does not do that.
+### Linking households across years
+
+A CU's four interviews usually straddle two calendar years, so one year's data hold only part of most households: in 2022's five files, 10% of CUs have all four interviews and 47% have just one. `clean.household_panel` links the years' data by CU id and then assigns each CU to one year, the one holding the middle of its recall months. With 2019–2024 linked, about a third of the CUs assigned to 2020–2023 have all four interviews. The first and last years have fewer, because their CUs' other interviews fall in 2018 or 2025.
+
+Two details:
+
+- **The Jan–Mar files appear in two years' data.** `fmli241.csv` ends the 2023 release and, as `fmli241x.csv`, starts the 2024 one. Linking keeps one copy of each interview, the later year's: the "x" files are re-releases with updated processing.
+- **Each CU is now counted in one year only.** Without linking, a CU whose interviews straddle 2022 and 2023 is in both years' models, as two partial households.
+
+What linking changes, and what it doesn't:
+
+| | Effect |
+|---|---|
+| Elasticities | Barely move. Their standard errors are about 15% *wider*, because each year has fewer, better-measured households (7,000 to 11,000 instead of 11,000 to 12,500), and the IV estimates already handle quarter-to-quarter noise. |
+| Spending inequality | Falls. The Gini of consumption, for example, drops by about 0.005–0.01 each year (section 9). |
+
+That second row is the general lesson. Noise in a household's spending averages out of a mean and is handled by instrumenting in a regression, but it adds straight onto a measure of dispersion.
+
+A single-year run cannot link, so a year's model results differ a little depending on whether its neighbors were run with it.
 
 ## 7. Models
 
@@ -171,9 +205,9 @@ Three things to understand about it:
 
 - **Shares add up to 1, so the *b*'s add up to 0** and the share-weighted elasticities average exactly 1. That is why 1 is the dividing line. It holds for the 15 major categories and for the 31 detail categories.
 - **Zeros are not a problem.** A household that bought no tobacco has a share of 0 and stays in. A log-log regression would have to drop it.
-- **Total spending must be instrumented.** Measured total spending contains the same noise as its parts: the car purchase raises both transportation and the total, which makes transportation look like more of a luxury than it is. Income moves a household's long-run spending but is unrelated to which quarter the car was bought, so log income serves as the instrument (two-stage least squares; the first-stage F statistic is about 1,200).
+- **Total spending must be instrumented.** Measured total spending contains the same noise as its parts: the car purchase raises both transportation and the total, which makes transportation look like more of a luxury than it is. Income moves a household's long-run spending but is unrelated to which quarter the car was bought, so log income serves as the instrument (two-stage least squares; the first-stage F statistic is about 900 to 1,700, depending on the year).
 
-Results for 2024 (`outputs/2024/elasticities.csv`): groceries 0.28, housing 0.83, and healthcare 0.90 are necessities; insurance and pensions 2.27, cash contributions 1.70, and entertainment 1.35 are luxuries. Tobacco is negative: households with bigger budgets spend less on it.
+Results for 2024 (`outputs/2024/elasticities.csv`): groceries 0.28, housing 0.83, apparel 0.89, and healthcare 0.91 are necessities; insurance and pensions 2.28, cash contributions 1.69, and entertainment 1.35 are luxuries. Tobacco is negative: households with bigger budgets spend less on it.
 
 ### Income elasticities
 
@@ -185,7 +219,7 @@ These come out much smaller. Total spending itself has an income elasticity of o
 
 `fit_quadratic` adds the square of log total spending, so that a category can be a luxury for small budgets and a necessity for large ones. Both the level and the square are instrumented (with log income and its square). Squaring the fitted value from a first stage instead is a classic mistake, known as the forbidden regression.
 
-In 2024 the curvature is clear for transportation (elasticity 1.45 at the 10th percentile of spending, 0.72 at the 90th) and healthcare (1.14 to 0.56): things that poorer households stretch to afford and richer ones already have. See `outputs/2024/engel_curvature.png`.
+In 2024 the curvature is clear for transportation (elasticity 1.45 at the 10th percentile of spending, 0.74 at the 90th) and healthcare (1.16 to 0.54): things that poorer households stretch to afford and richer ones already have. See `outputs/2024/engel_curvature.png`.
 
 A limit of this model family: nothing keeps a predicted share above zero, and the elasticity divides by the share. Where the predicted share nearly vanishes, the package reports no elasticity rather than a wild number.
 
@@ -208,7 +242,39 @@ Choices that matter:
 
 What it cannot show: every group is assumed to pay the same price change within a category. Differences in where people shop or which varieties they buy are invisible here.
 
-## 9. What this data is not good for
+## 9. Inequality: income, spending, consumption
+
+Households borrow and save to ride out good and bad years, so what they spend tracks their long-run resources more closely than one year's income does. That makes spending inequality a natural complement to income inequality. [inequality.py](../src/cex/inequality.py) measures both, with a weighted Gini coefficient and the ratio of the 90th to the 10th percentile, for three quantities:
+
+- **Income** before taxes.
+- **Total spending** as BLS defines it.
+- **Consumption**: total spending less cash contributions and personal insurance and pensions. Those are transfers to others and saving for retirement, and they rise steeply with income (expenditure elasticities near 2), so leaving them in overstates inequality in what households consume.
+
+Each is measured per household and per equivalent person: divided by the square root of family size, so that a family of four needs twice what a single person does, not four times.
+
+### How long a period?
+
+One quarter's spending, annualized, mixes a household's usual level with the luck of the quarter. Among the 14,837 linked CUs with all four interviews (`outputs/2019-2024/inequality_by_period.csv`), the Gini of consumption is:
+
+| Spending measured over | Gini |
+|---|---|
+| 1 quarter | 0.379 |
+| 2 quarters | 0.358 |
+| 4 quarters | 0.341 |
+
+The households are the same in every row; only the length of the period changes. About a tenth of single-quarter consumption inequality is therefore quarter-to-quarter noise. Even a year's spending has some, which is one reason to be careful comparing these numbers with studies that use a different survey or period.
+
+### The results
+
+`outputs/2019-2024/inequality.png`. Per equivalent person, the consumption Gini is about 0.32 every year and the income Gini about 0.44–0.46: spending is markedly more equal than income. Neither moves by more than about 0.015 over 2019–2024, about the width of a 95% confidence interval.
+
+Things to keep in mind:
+
+- Income is before taxes, and set to zero where a household reports a loss.
+- Top-coding (section 5) shortens the upper tail of both income and spending.
+- Owners' housing enters spending as out-of-pocket costs. Older owners with a paid-off home therefore look poorer in consumption terms than they are. Using the rental value of the home instead (section 8) is a common fix.
+
+## 10. What this data is not good for
 
 - **Price elasticities.** The survey records dollars, not quantities or prices. Outside prices vary only by region and month, and so does everything else that changes over time. A first attempt at a gasoline demand curve for this repo gave answers that depended entirely on the time controls, so it was left out.
 - **Detailed food or clothing.** Those are in the Diary survey.
@@ -216,13 +282,13 @@ What it cannot show: every group is assumed to pay the same price change within 
 - **Long household histories.** Each household is seen for at most a year.
 - **Wealth and saving.** Assets are asked once, coarsely. Income minus spending is a poor measure of saving, because both are measured with error and "spending" here includes pension contributions.
 
-## 10. Things to try next
+## 11. Things to try next
 
 Roughly in order of difficulty:
 
 1. Change the detail cut. `stubs.SPLIT_FURTHER` controls which groups are split one level deeper; add utilities and look at electricity against telephone service.
 2. Add a control or a grouping. `clean_fmli` is where FMLI columns become household traits; `summarize.GROUPINGS` lists what the tables are broken down by.
-3. Compare consumption and income inequality. Compute a weighted Gini of `total_annual` and of income on household-year data, with replicate-weight standard errors.
-4. Link households across years by `cuid` so that the models use all four interviews.
+3. Add inequality within and between groups: a Theil index splits overall inequality into the part between, say, age groups and the part within them.
+4. Fit one model on all years at once, with year effects, and test whether the elasticities changed.
 5. Use the member file (MEMI) to build household composition in more detail and estimate how spending scales with family size.
 6. Bring in the Diary survey and reproduce a published table exactly. The `CE-HG-Integ-YYYY.txt` files in `stubs.zip` say which survey each item is published from.
