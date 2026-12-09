@@ -9,10 +9,12 @@ from pathlib import Path
 import pandas as pd
 
 from cex import inflation, plots, spending
-from cex.clean import CATEGORIES, household_year
+from cex.breaks import MIN_QUARTERS, find_breaks, quarterly_log_se, quarterly_means
+from cex.clean import CATEGORIES, household_panel, link_interviews
 from cex.cpi import cpi
 from cex.dataset import YearData, load_year
 from cex.download import download_interview, download_stubs
+from cex.inequality import by_measurement_period, inequality
 from cex.load import needs_previous_release, quarterly_files
 from cex.model import EngelResults, fit_engel, fit_quadratic
 from cex.prices import category_price_change, download_prices, load_prices
@@ -55,13 +57,14 @@ def _print(title: str, table: pd.DataFrame, decimals: int = 2) -> None:
 
 @dataclass
 class YearResults:
-    data: YearData
-    households: pd.DataFrame
+    data: YearData  # without its item-level records, which are dropped once summarized to save memory
     means: pd.DataFrame
     groups: pd.DataFrame  # group means for the major and the detail categories
-    engel: EngelResults
-    detail_engel: EngelResults
     inflation: pd.DataFrame | None  # inflation.year_link, or None without price data for the following year
+    households: pd.DataFrame | None = None  # the households assigned to this year (clean.household_panel)
+    engel: EngelResults | None = None
+    detail_engel: EngelResults | None = None
+    inequality: pd.DataFrame | None = None
 
 
 def _print_fmli_check(data: YearData) -> None:
@@ -81,10 +84,10 @@ def _percent(table: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
     return table.assign(**{col: 100 * table[col] for col in columns})
 
 
-def run_year(
+def describe_year(
     year: int, data_dir: Path, output_dir: Path, make_plots: bool = True, prices: pd.DataFrame | None = None
 ) -> YearResults:
-    """Load, clean, summarize, and model one year."""
+    """Load and clean one year, and write everything that does not need households: means, groups, inflation."""
     print(f"\n=== {year} ===\nLoading the quarterly FMLI, MTBI, and ITBI files ...")
     data = load_year(year, data_dir / "raw")
     df = data.interviews
@@ -118,8 +121,32 @@ def run_year(
     by_quintile = groups[(groups["grouping"] == "income_quintile") & (groups["item"] == "total")]
     _print("Total spending by income quintile", by_quintile.set_index("group")[["mean", "mean_se"]], decimals=0)
 
-    households = household_year(df)
-    print(f"\nFitting Engel curves on {len(households):,} households (5 income imputations x 45 weights) ...")
+    link = None
+    if prices is not None:
+        try:
+            link = inflation.year_link(df, prices, year)
+        except KeyError as err:
+            print(f"\nNo inflation by group for {year}-{year + 1}: {err.args[0]}")
+        else:
+            link.to_csv(out / "inflation.csv", index=False)
+            _print(
+                f"Inflation {year}-{year + 1} by group, in %, with each group's {year} basket at {year + 1} prices.\n"
+                "gap: percentage points above or below all consumer units",
+                _percent(link, ["inflation", "inflation_se", "gap", "gap_se"]).set_index(["grouping", "group"]),
+            )
+
+    if make_plots:
+        plots.plot_quintile_shares(groups, out / "budget_shares_by_quintile.png", year)
+    data.records = data.records.iloc[:0]
+    return YearResults(data, means, groups, link)
+
+
+def model_year(result: YearResults, households: pd.DataFrame, output_dir: Path, make_plots: bool = True) -> None:
+    """Fit the Engel models and measure inequality on the households assigned to one year."""
+    year = result.data.year
+    out = output_dir / str(year)
+    print(f"\n=== {year}: models ===")
+    print(f"Fitting Engel curves on {len(households):,} households (5 income imputations x 45 weights) ...")
     engel = fit_engel(households)
     engel.elasticities.to_csv(out / "elasticities.csv")
     engel.coefficients.to_csv(out / "engel_coefficients.csv")
@@ -142,7 +169,7 @@ def run_year(
         f"\nFirst stage: log total spending on log income, coef {fs['coef']:.3f} (se {fs['se']:.3f}, F {fs['F']:,.0f})"
     )
 
-    detail_engel = fit_engel(households, categories=data.detail, income_model=False)
+    detail_engel = fit_engel(households, categories=result.data.detail, income_model=False)
     detail_engel.elasticities.drop(columns=[c for c in detail_engel.elasticities if c.startswith("income_")]).to_csv(
         out / "detail_elasticities.csv"
     )
@@ -157,27 +184,21 @@ def run_year(
         curved[["curvature_t", *shown]],
     )
 
-    link = None
-    if prices is not None:
-        try:
-            link = inflation.year_link(df, prices, year)
-        except KeyError as err:
-            print(f"\nNo inflation by group for {year}-{year + 1}: {err.args[0]}")
-        else:
-            link.to_csv(out / "inflation.csv", index=False)
-            _print(
-                f"Inflation {year}-{year + 1} by group, in %, with each group's {year} basket at {year + 1} prices.\n"
-                "gap: percentage points above or below all consumer units",
-                _percent(link, ["inflation", "inflation_se", "gap", "gap_se"]).set_index(["grouping", "group"]),
-            )
+    unequal = inequality(households)
+    unequal.to_csv(out / "inequality.csv")
+    _print(
+        "Inequality across households (Gini coefficient and 90/10 percentile ratio).\n"
+        "consumption: total spending less cash contributions and insurance and pensions",
+        unequal["estimate"].unstack("statistic").unstack("scale"),
+        decimals=3,
+    )
 
     if make_plots:
         plots.plot_elasticities(engel, out / "elasticities.png", year)
         plots.plot_detail_elasticities(detail_engel, out / "detail_elasticities.png", year)
         plots.plot_curvature(curvature, out / "engel_curvature.png", year)
-        plots.plot_quintile_shares(groups, out / "budget_shares_by_quintile.png", year)
         plots.plot_engel_curves(households, engel, out / "engel_curves.png", year)
-    return YearResults(data, households, means, groups, engel, detail_engel, link)
+    result.households, result.engel, result.detail_engel, result.inequality = households, engel, detail_engel, unequal
 
 
 def run(years: list[int], data_dir: Path, output_dir: Path, make_plots: bool = True) -> None:
@@ -202,7 +223,19 @@ def run(years: list[int], data_dir: Path, output_dir: Path, make_plots: bool = T
         prices = None
         print(f"\nSkipping inflation by group: {err}")
 
-    results = {year: run_year(year, data_dir, output_dir, make_plots, prices) for year in years}
+    results = {year: describe_year(year, data_dir, output_dir, make_plots, prices) for year in years}
+
+    # Households: a consumer unit's interviews often fall in two years' data, so link them first.
+    interviews = {year: result.data.interviews for year, result in results.items()}
+    panel = household_panel(interviews)
+    if len(years) > 1:
+        full = (panel["interviews"] == 4).mean()
+        print(
+            f"\nLinked {len(panel):,} consumer units across {len(years)} years' data; "
+            f"{full:.0%} have all four interviews. Each is assigned to one year."
+        )
+    for year, result in results.items():
+        model_year(result, panel[panel["year"] == year].drop(columns="year"), output_dir, make_plots)
 
     if len(years) > 1:
         print(f"\n=== {years[0]}-{years[-1]} ===")
@@ -221,6 +254,8 @@ def run(years: list[int], data_dir: Path, output_dir: Path, make_plots: bool = T
             plots.plot_trends(table, out / "trends.png")
             plots.plot_elasticity_trends(elasticities, out / "elasticities.png")
         _run_inflation(results, prices, out, make_plots)
+        _run_inequality(results, link_interviews(interviews), out, make_plots)
+        _run_breaks(results, link_interviews(interviews), out, make_plots)
 
     print(f"\nResults written to {output_dir}")
 
@@ -249,6 +284,43 @@ def _run_inflation(results: dict[int, YearResults], prices: pd.DataFrame | None,
     )
     if make_plots:
         plots.plot_inflation_gaps(cumulative, out / "inflation.png", official)
+
+
+def _run_inequality(results: dict[int, YearResults], interviews: pd.DataFrame, out: Path, make_plots: bool) -> None:
+    """Inequality by year, and how much it depends on the length of the period spending is measured over."""
+    table = pd.concat({year: result.inequality for year, result in results.items()}, names=["year"]).reset_index()
+    table.to_csv(out / "inequality.csv", index=False)
+    periods = by_measurement_period(interviews)
+    periods.to_csv(out / "inequality_by_period.csv", index=False)
+    _print(
+        f"Gini of spending measured over 1, 2, and 4 quarters, for the {periods['n'].iloc[0]:,} consumer units\n"
+        "with all four interviews: the gap is inequality that comes from quarter-to-quarter swings",
+        periods.pivot(index="quarters", columns="measure", values="gini"),
+        decimals=3,
+    )
+    if make_plots:
+        plots.plot_inequality(table, out / "inequality.png")
+
+
+def _run_breaks(results: dict[int, YearResults], interviews: pd.DataFrame, out: Path, make_plots: bool) -> None:
+    """Flag quarters where a category's spending steps up or down: candidate survey changes."""
+    detail = next(iter(results.values())).data.detail
+    categories = list(dict.fromkeys([*CATEGORIES, *detail]))
+    means = quarterly_means(interviews, categories)
+    if len(means) < MIN_QUARTERS:
+        print(f"\nNot enough quarters ({len(means)}) to look for breaks in the spending series.")
+        return
+    means.to_csv(out / "quarterly_means.csv")
+    breaks = find_breaks(means, quarterly_log_se(interviews, categories))
+    breaks.to_csv(out / "breaks.csv", index=False)
+    flagged = breaks[breaks["flag"] != ""].set_index(["category", "quarter"])
+    _print(
+        "Quarters where a category's spending jumped (change and shift in log points, seasonally adjusted).\n"
+        "step: the new level lasted; shock: it went back. Check steps against BLS's notes on survey changes",
+        flagged[["change", "shift", "flag"]],
+    )
+    if make_plots:
+        plots.plot_breaks(means, breaks, out / "breaks.png")
 
 
 def main(argv: list[str] | None = None) -> None:

@@ -35,6 +35,7 @@ def test_run_multiple_years_end_to_end(tmp_path):
         "detail_elasticities",
         "engel_curvature",
         "inflation",
+        "inequality",
         "fmli_check",
     ]
     figures = ["elasticities", "detail_elasticities", "engel_curvature", "budget_shares_by_quintile", "engel_curves"]
@@ -54,7 +55,15 @@ def test_run_multiple_years_end_to_end(tmp_path):
     renters = cumulative[cumulative["group"] == "renter"].iloc[0]
     assert renters["gap"] > 0  # synthetic rent rises fastest
     assert pd.read_csv(both / "inflation_contributions.csv")["grouping"].eq("income_quintile").all()
-    for figure in ["trends", "elasticities", "inflation"]:
+    inequality = pd.read_csv(both / "inequality.csv")
+    assert sorted(inequality["year"].unique()) == [2023, 2024]
+    assert set(inequality["measure"]) == {"income", "total_spending", "consumption"}
+    periods = pd.read_csv(both / "inequality_by_period.csv")
+    assert sorted(periods["quarters"].unique()) == [1, 2, 4] and (periods["n"] > 0).all()
+    # 2023Q1 to 2025Q1: nine quarters, enough to look for breaks. The synthetic series have none.
+    assert len(pd.read_csv(both / "quarterly_means.csv")) == 9
+    assert not pd.read_csv(both / "breaks.csv", keep_default_na=False)["flag"].eq("step").any()
+    for figure in ["trends", "elasticities", "inflation", "inequality", "breaks"]:
         assert (both / f"{figure}.png").exists(), figure
     detail = pd.read_csv(out / "2024" / "detail_elasticities.csv", index_col="category")
     assert len(detail) == 31 and "income_elasticity" not in detail

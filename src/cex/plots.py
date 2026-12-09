@@ -60,7 +60,27 @@ STYLE = {
     "legend.labelcolor": INK_SECONDARY,
 }
 
-DOLLARS = FuncFormatter(lambda v, _: f"${v / 1000:,.0f}k" if abs(v) >= 1000 else f"${v:,.0f}")
+
+def _dollars(value: float, _position=None) -> str:
+    if abs(value) < 1000:
+        return f"${value:,.0f}"
+    thousands = value / 1000
+    return f"${thousands:,.0f}k" if thousands == round(thousands) else f"${thousands:,.1f}k"
+
+
+DOLLARS = FuncFormatter(_dollars)
+
+
+def _spread(values: list[float], min_gap: float) -> list[float]:
+    """Nudge sorted label positions apart so that neighbors are at least `min_gap` apart."""
+    order = np.argsort(values)
+    placed = np.array(values, dtype=float)[order]
+    for i in range(1, len(placed)):
+        placed[i] = max(placed[i], placed[i - 1] + min_gap)
+    shift = (placed - np.array(values)[order]).mean() / 2  # keep the group centered on the data
+    out = np.empty_like(placed)
+    out[order] = placed - shift
+    return list(out)
 
 
 def _figure(width: float, height: float, title: str) -> Figure:
@@ -386,4 +406,87 @@ def plot_inflation_gaps(cumulative: pd.DataFrame, path: Path, official: float | 
         note = f"Percentage points above or below all consumer units ({100 * everyone['inflation']:.1f}%"
         note += f"; published CPI-U {100 * official:.1f}%)" if official is not None else ")"
         np.atleast_1d(axes)[-1].set_xlabel(note + "\nBars: 95% confidence intervals")
+        return _save(fig, path)
+
+
+def plot_breaks(means: pd.DataFrame, breaks: pd.DataFrame, path: Path, max_panels: int = 12) -> Path:
+    """Quarterly mean spending for the categories with a flagged step, the flagged quarters marked."""
+    steps = breaks[breaks["flag"] == "step"]
+    order = steps.assign(size=steps["change"].abs()).sort_values("size", ascending=False)["category"]
+    categories = list(dict.fromkeys(order))[:max_panels]
+    quarters = [str(q) for q in means.index]
+    x = np.arange(len(quarters))
+    columns = 4
+    rows = max(1, -(-len(categories) // columns))
+    with mpl.rc_context(STYLE):
+        title = f"Possible breaks in the spending series, {quarters[0]}–{quarters[-1]} (by interview quarter)"
+        fig = _figure(11, 2.3 * rows + 0.9, title)
+        axes = np.atleast_1d(fig.subplots(rows, columns, sharex=True, squeeze=False)).ravel()
+        for ax, category in zip(axes, categories):
+            ax.plot(x, means[category], color=SERIES[0], marker="o", markersize=3)
+            for k, quarter in enumerate(steps.loc[steps["category"] == category, "quarter"]):
+                i = quarters.index(quarter)
+                ax.axvline(i - 0.5, color=INK_SECONDARY, linewidth=1)
+                ax.annotate(
+                    quarter,
+                    (i - 0.5, 1),
+                    xycoords=("data", "axes fraction"),
+                    xytext=(3, -2 - 11 * (k % 2)),  # alternate heights so that nearby labels don't collide
+                    textcoords="offset points",
+                    va="top",
+                    fontsize=7.5,
+                    color=INK_SECONDARY,
+                )
+            ax.set_title(label(category))
+            ax.yaxis.set_major_formatter(DOLLARS)
+            ax.set_ylim(bottom=0)
+            ax.grid(axis="x", visible=False)
+            ticks = [i for i, q in enumerate(quarters) if q.endswith("Q1")]
+            ax.set_xticks(ticks, [quarters[i][:4] for i in ticks])
+        for ax in axes[len(categories) :]:
+            ax.set_visible(False)
+        fig.supylabel("Annualized spending per consumer unit", color=INK_SECONDARY, fontsize=9)
+        return _save(fig, path)
+
+
+INEQUALITY_LABELS = {"income": "Income", "total_spending": "Total spending", "consumption": "Consumption"}
+
+
+def plot_inequality(table: pd.DataFrame, path: Path, scale: str = "per_equivalent_person") -> Path:
+    """Gini coefficient and 90/10 ratio of income, total spending, and consumption by year, with 95% CIs."""
+    rows = table[table["scale"] == scale]
+    years = sorted(rows["year"].unique())
+    with mpl.rc_context(STYLE):
+        title = f"Inequality of income and spending, {years[0]}–{years[-1]} (per equivalent person; bars: 95% CIs)"
+        fig = _figure(10, 4, title)
+        axes = fig.subplots(1, 2)
+        for ax, statistic, heading in zip(
+            axes, ["gini", "p90_p10"], ["Gini coefficient", "90th percentile ÷ 10th percentile"]
+        ):
+            ends = []
+            for slot, (measure, name) in enumerate(INEQUALITY_LABELS.items()):
+                line = rows[(rows["measure"] == measure) & (rows["statistic"] == statistic)].sort_values("year")
+                ax.plot(
+                    line["year"], line["estimate"], color=SERIES[slot], marker="o", markeredgecolor=SURFACE, label=name
+                )
+                ax.vlines(
+                    line["year"],
+                    line["estimate"] - Z_95 * line["se"],
+                    line["estimate"] + Z_95 * line["se"],
+                    color=SERIES[slot],
+                    linewidth=1.5,
+                )
+                ends.append((name, line["estimate"].iloc[-1]))
+            ax.set_title(heading)
+            ax.set_ylim(bottom=0)
+            ax.set_ylim(top=ax.get_ylim()[1])  # freeze the scale before placing labels by it
+            label_y = _spread([value for _, value in ends], 0.06 * ax.get_ylim()[1])
+            for (name, _), y in zip(ends, label_y):
+                ax.annotate(
+                    name, (years[-1], y), xytext=(8, 0), textcoords="offset points", va="center", color=INK_SECONDARY
+                )
+            ax.set_xticks(years, [str(y) for y in years])
+            ax.set_xlim(years[0] - 0.4, years[-1] + 1.6)  # room for the labels
+            ax.grid(axis="x", visible=False)
+        axes[0].legend(loc="upper left", bbox_to_anchor=(0, -0.08), ncol=3)
         return _save(fig, path)

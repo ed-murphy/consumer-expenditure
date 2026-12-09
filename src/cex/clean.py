@@ -194,10 +194,11 @@ def household_year(df: pd.DataFrame) -> pd.DataFrame:
 
     Each interview's weight stands for a quarter of a population-year, so a
     CU's weights (full-sample and replicates) are the sums of its interview
-    weights divided by 4. (A year's data hold five quarterly files, so these sum
-    to about 1.25 times the population; only relative weights matter for the
-    models.) Income is averaged across interviews; household traits come from
-    the latest interview.
+    weights divided by 4. Income is averaged across interviews; household
+    traits come from the latest interview.
+
+    One year's data hold only part of most households' interviews; use
+    `household_panel` to combine several years' data first.
     """
     df = df.sort_values(["cuid", "interview_year", "interview_month"])
     by_cu = df.groupby("cuid", sort=True)
@@ -212,3 +213,65 @@ def household_year(df: pd.DataFrame) -> pd.DataFrame:
         ],
         axis=1,
     )
+
+
+# Interview-table columns that `household_year` does not average but that linking needs.
+_LINK_COLUMNS = ["newid", "cuid", "interview_year", "interview_month", *WEIGHT_COLUMNS, *HOUSEHOLD_TRAITS]
+
+
+def link_interviews(interviews_by_year: dict[int, pd.DataFrame]) -> pd.DataFrame:
+    """Every interview in several years' data, once each, with the `release_year` it was taken from.
+
+    A year's data end with the next January-March's interviews, which are also
+    the first interviews of the next year's data. Where an interview appears
+    in both, the later year's version is kept: BLS sometimes re-releases that
+    quarter with updated processing (the "x" files), and the later year's
+    category tree is the more recent.
+    """
+    frames = []
+    columns = None
+    for year in sorted(interviews_by_year):
+        df = interviews_by_year[year]
+        keep = [c for c in df if c in _LINK_COLUMNS or c.endswith("_annual") or c.startswith("income_before_tax")]
+        if columns is not None and set(keep) != columns:
+            raise ValueError(
+                f"The {year} interview table has different columns from the earlier years: "
+                f"{sorted(set(keep) ^ columns)}. Every year must have the same spending categories."
+            )
+        columns = set(keep)
+        frames.append(df[keep].assign(release_year=year))
+    combined = pd.concat(frames, ignore_index=True)
+    return combined.sort_values("release_year", kind="stable").drop_duplicates("newid", keep="last")
+
+
+def household_panel(interviews_by_year: dict[int, pd.DataFrame]) -> pd.DataFrame:
+    """One row per consumer unit across several years' data, each assigned to one `year`.
+
+    A CU is interviewed four times, three months apart, so its interviews
+    usually straddle two calendar years: within one year's data, most CUs
+    have only one or two. Linking the years' data by CU id brings all of a
+    CU's interviews together (see household_year for how they are combined).
+
+    Each CU is then assigned to the calendar year that holds the middle of its
+    recall months, the year its interviews best describe. If that year's data
+    were not loaded, it goes to the nearest loaded year that holds one of its
+    interviews; with a single year loaded, every CU goes to that year.
+
+    Spending stays in the dollars of the months it was spent in. A CU's
+    interviews span at most a year, so the mix of prices this introduces is
+    small next to the noise that linking removes.
+    """
+    interviews = link_interviews(interviews_by_year)
+    households = household_year(interviews.drop(columns="release_year"))
+
+    # An interview in month m covers months m-3 to m-1; its middle month is m-2.
+    middle_month = interviews["interview_year"] * 12 + interviews["interview_month"] - 1 - 2
+    middle_year = (middle_month.groupby(interviews["cuid"]).mean() // 12).astype(int)
+    # Candidate years: every year whose data held one of the CU's interviews, duplicates included.
+    candidates = pd.concat(
+        [df[["cuid"]].assign(year=year) for year, df in interviews_by_year.items()], ignore_index=True
+    ).drop_duplicates()
+    candidates["distance"] = (candidates["year"] - candidates["cuid"].map(middle_year)).abs()
+    chosen = candidates.sort_values(["distance", "year"], ascending=[True, False]).drop_duplicates("cuid")
+    households.insert(0, "year", chosen.set_index("cuid")["year"].reindex(households.index))
+    return households
